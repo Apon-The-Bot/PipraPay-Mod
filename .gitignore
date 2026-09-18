@@ -11,8 +11,9 @@ pp-content/pp-media/storage/*
 !pp-content/pp-media/storage/index.php
 
 # Editor directories
-.vscode/
 .idea/
 *.suo
 *.ntvs*
 *.njsproj
+config.bat
+node_modules
