@@ -904,6 +904,28 @@
     function MFSMessageVerified(string $mfs, string $message){
         $message = trim(preg_replace('/\s+/', ' ', $message));
 
+        // bKash Merchant receipts can omit the payer entirely. Match only
+        // the full incoming receipt, and use PipraPay's missing-number marker.
+        if (strtolower($mfs) === 'bkash') {
+            $money = '((?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2})';
+            $receipt = '~\AYou have received payment (?:of )?Tk ' . $money
+                . ' ?\.(?: Ref[:\-]? ([^\s]{1,64}))? Fee Tk ' . $money
+                . '\. Balance Tk ' . $money
+                . '\. TrxID ([A-Z0-9]{10}) at ([0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2})\z~i';
+            if (preg_match($receipt, $message, $fields)) {
+                $amount = str_replace(',', '', $fields[1]);
+                if (!preg_match('/[1-9]/', $amount)) return false;
+
+                return [
+                    'mfs' => 'bkash', 'type' => 'Merchant', 'raw' => $message,
+                    'amount' => $amount, 'sender' => '--', 'ref' => $fields[2],
+                    'fee' => str_replace(',', '', $fields[3]),
+                    'balance' => str_replace(',', '', $fields[4]),
+                    'trxid' => $fields[5], 'datetime' => $fields[6],
+                ];
+            }
+        }
+
         $formats = [
             'bkash' => [
                 // 🔹 PERSONAL (Most specific first)
