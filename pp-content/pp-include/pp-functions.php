@@ -904,24 +904,26 @@
     function MFSMessageVerified(string $mfs, string $message){
         $message = trim(preg_replace('/\s+/', ' ', $message));
 
-        // bKash Merchant receipts can omit the payer entirely. Match only
-        // the full incoming receipt, and use PipraPay's missing-number marker.
+        // bKash Merchant messages can omit the payer, or repeat the same
+        // mobile number after a business label. Match complete receipts only.
         if (strtolower($mfs) === 'bkash') {
-            $money = '((?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2})';
-            $receipt = '~\AYou have received payment (?:of )?Tk ' . $money
-                . ' ?\.(?: Ref[:\-]? ([^\s]{1,64}))? Fee Tk ' . $money
-                . '\. Balance Tk ' . $money
-                . '\. TrxID ([A-Z0-9]{10}) at ([0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2})\z~i';
-            if (preg_match($receipt, $message, $fields)) {
-                $amount = str_replace(',', '', $fields[1]);
+            $money = '(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2}';
+            $tail = '\.(?: Ref[:\-]? (?<ref>[^\s]{1,64}))? Fee Tk (?<fee>' . $money . ')'
+                . '\. Balance Tk (?<balance>' . $money . ')'
+                . '\. TrxID (?<trxid>[A-Z0-9]{10}) at (?<datetime>[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2})\z~i';
+            $receipt = '~\AYou have received payment (?:of )?Tk (?<amount>' . $money . ') ?' . $tail;
+            $named = '~\AYou have received Tk (?<amount>' . $money . ')'
+                . ' from [A-Z]{1,32} [A-Z]{1,32}_(?<sender>01[3-9][0-9]{8}) \k<sender>' . $tail;
+            if (preg_match($receipt, $message, $fields) || preg_match($named, $message, $fields)) {
+                $amount = str_replace(',', '', $fields['amount']);
                 if (!preg_match('/[1-9]/', $amount)) return false;
 
                 return [
                     'mfs' => 'bkash', 'type' => 'Merchant', 'raw' => $message,
-                    'amount' => $amount, 'sender' => '--', 'ref' => $fields[2],
-                    'fee' => str_replace(',', '', $fields[3]),
-                    'balance' => str_replace(',', '', $fields[4]),
-                    'trxid' => $fields[5], 'datetime' => $fields[6],
+                    'amount' => $amount, 'sender' => $fields['sender'] ?? '--', 'ref' => $fields['ref'],
+                    'fee' => str_replace(',', '', $fields['fee']),
+                    'balance' => str_replace(',', '', $fields['balance']),
+                    'trxid' => $fields['trxid'], 'datetime' => $fields['datetime'],
                 ];
             }
         }
