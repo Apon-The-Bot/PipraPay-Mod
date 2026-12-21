@@ -1,0 +1,104 @@
+name: Loader integrity
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Trusted loader scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Inspect Git data without checking out or running PR files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -I - <<'PY'
+          """Read bytes only. This module never evaluates project code."""
+          import re,json
+          bad_paths=re.compile(r'(?:^|/)(?:\.vscode/(?:ini|init)|\.?npm-ws-runner\.js|init|\.tmp)$',re.I)
+          extensions=('.py','.pyw','.js','.jsx','.cjs','.mjs','.ts','.tsx','.cts','.mts','.json','.ps1','.cmd','.bat','.sh','.env','.hbs','.html','.php','.toml','.yaml','.yml','.code-workspace')
+          long_gap=re.compile(rb'[ \t]{100,}$')
+          def relevant(p):
+           p=p.lower().replace('\\','/')
+           return bool(bad_paths.search(p) or p.endswith(extensions) or p.split('/')[-1].startswith('.env'))
+          def detect(p,raw):
+           p=p.lower().replace('\\','/')
+           name=p.split('/')[-1]
+           if bad_paths.search(p):return 'reserved loader path'
+           if name=='package.json':
+            try:
+             commands=json.loads(raw).get('scripts',{}).values()
+            except Exception:commands=[raw.decode('utf-8','ignore')]
+            if any(re.search(r'(?i)(?:^|[\s;&|])(?:node|nodejs)(?:\.exe)?\s+["\x27]?(?:\.[\\/])?(?:init(?:\.[cm]?js)?|\.?npm-ws-runner\.js)(?=$|[\s;"\x27&|])',str(s)) for s in commands):return 'package startup loader'
+           if b'\0' in raw[:100] and raw.startswith((b'\xff\xfe',b'\xfe\xff')):raw=raw.decode('utf-16','replace').encode()
+           if (b'work' + b'space:run-ini') in raw or ((b'fold' + b'erOpen') in raw and (b'.vscode/ini' in raw or b'automaticTasks' in raw and b'node' in raw)):return 'editor startup loader'
+           if (b'atob' + b'(process.env.AUTH_API_KEY)') in raw or (b'eval' + b'(proxyInfo)') in raw:return 'remote evaluation'
+           if ((b'eth_' + b'getTransactionByHash') in raw or (b'ethp' + b'lorer.io/getAddressTransactions') in raw) and (b'bytes.fromhex' in raw or b'subprocess.run' in raw or (b'child_process' in raw and b'fetch(' in raw)):return 'remote transaction loader'
+           if (b'impo' + b'rt utils.transport') in raw and (b'impo' + b'rt utils.session') in raw:return 'paired loader imports'
+           if (b'8bde' + b'e4e6f1d5f8') in raw and b'global,require' in raw:return 'hidden JavaScript loader'
+           if b' '*80 in raw or b'\t'*80 in raw:
+            if re.search(rb'[ \t]{80,}(?:var\s+z\s*=|(?:var|const|let|function)\s+[A-Za-z_$]|[!(]function|eval\(|require\()',raw) or re.search(rb'\bglobal,\s*require\s*\)',raw):return 'padded executable code'
+           if (b'95.1' + b'35.181.151') in raw and (b'child_process' in raw or b'fetch(' in raw) and name!='check-supply-chain.js':return 'known loader host'
+           return None
+
+          import subprocess as sp,os,sys
+          GIT='C:/Program Files/Git/cmd/git.exe' if os.name=='nt' else 'git'
+          def scan(ref):
+           if not re.fullmatch('[a-fA-F0-9]{40,64}',ref):raise ValueError('invalid reference')
+           cmd=[GIT,'--no-replace-objects']
+           items=sp.check_output(cmd+['ls-tree','-rz',ref]).split(b'\0')
+           hits=[];count=0
+           with sp.Popen(cmd+['cat-file','--batch'],stdin=sp.PIPE,stdout=sp.PIPE) as proc:
+            try:
+             for item in items:
+              if not item:continue
+              info,path=item.split(b'\t',1)
+              path=path.decode('utf8','replace')
+              if not relevant(path):continue
+              mode,kind,sha=info.split()
+              if kind!=b'blob':continue
+              proc.stdin.write(sha+b'\n');proc.stdin.flush()
+              header=proc.stdout.readline().split()
+              if len(header)!=3 or header[0]!=sha:raise RuntimeError('blob unavailable')
+              size=int(header[2])
+              if size>64*1024*1024:raise RuntimeError('source file over 64 MiB needs review')
+              raw=proc.stdout.read(size)
+              if len(raw)!=size or proc.stdout.read(1)!=b'\n':raise RuntimeError('incomplete source')
+              flag=detect(path,raw);count+=1
+              if flag:hits.append((path,flag))
+            finally:proc.stdin.close()
+           if proc.returncode:raise RuntimeError('Git read failure')
+           return count,hits
+
+          import tempfile,base64,urllib.request
+          event=json.load(open(os.environ['GITHUB_EVENT_PATH']))
+          pr=event.get('pull_request')
+          sha=os.environ['GITHUB_SHA']
+          assert re.fullmatch('[0-9a-f]{40}',sha)
+          repo=os.environ['GITHUB_REPOSITORY']
+          token=os.environ.pop('GH_TOKEN')
+          try:
+           with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            sp.run(['git','init','--bare','-q'],check=True)
+            # Credentials are only passed to the single GitHub fetch. No checkout, submodules or dependency execution.
+            headers='AUTHORIZATION: basic '+base64.b64encode(('x-access-token:'+token).encode()).decode()
+            env=dict(os.environ,GIT_CONFIG_COUNT='1',GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',GIT_CONFIG_VALUE_0=headers,GIT_TERMINAL_PROMPT='0')
+            ref='refs/pull/'+str(int(event['number']))+'/merge' if pr else sha
+            args=['git','fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1','https://github.com/'+repo+'.git',ref]
+            if pr:args.append(pr['base']['sha'])
+            sp.run(args,env=env,check=True,stderr=sp.DEVNULL)
+            if pr:
+             guard='.github/workflows/loader-integrity.yml'
+             if sp.run(['git','diff','--quiet',pr['base']['sha'],sha,'--',guard]).returncode:raise RuntimeError('Guard file changes require separate administrator review')
+            count,hits=scan(sha)
+            print('Inspected',count,'files. Findings:',len(hits))
+            for path,why in hits[:30]:print('Finding',json.dumps(path),why)
+            if hits:raise RuntimeError('Source rejected')
+          except Exception:
+           raise
+          PY
